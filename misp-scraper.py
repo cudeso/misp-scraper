@@ -78,7 +78,7 @@ class MispScraperFeedparser():
                 if parsed_feed_url.scheme in ["http", "https"]:
                         # Try curl_cffi first. Fall back to plain requests.
                         try:
-                            response = cf_requests.get(rss_feed, impersonate="chrome124", timeout=30)
+                            response = cf_requests.get(rss_feed, impersonate="chrome", timeout=30)
                             response.raise_for_status()
                             rss_feed_content = feedparser.parse(response.content)
                         except Exception as curl_err:
@@ -175,7 +175,7 @@ class MispScraperFeedparser():
         if not url:
             return False
         try:
-            response = cf_requests.get(url, impersonate="chrome124", timeout=30)
+            response = cf_requests.get(url, impersonate="chrome", timeout=30)
             response.raise_for_status()
             # Not HTML. The report is made from the PDF when the event is created.
             if is_pdf(response):
@@ -432,7 +432,7 @@ class MispScraperEvent():
         pdf = None
         if not rawhtml and link:
             try:
-                response = cf_requests.get(link, impersonate="chrome124", timeout=30)
+                response = cf_requests.get(link, impersonate="chrome", timeout=30)
                 if not response.ok:
                     self._flag_http_error(event, link, response.status_code)
                     return False
