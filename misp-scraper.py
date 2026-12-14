@@ -97,6 +97,37 @@ CLOSING = re.compile(
     re.IGNORECASE)
 # Less text than this and the article was not found
 ARTICLE_MIN_TEXT = 200
+# Table cells with the line numbers of a code highlighter: Crayon, SyntaxHighlighter, Pygments, highlight.js
+LINE_NUMBER_CLASSES = {"crayon-nums", "gutter", "linenos", "line-numbers", "hljs-ln-numbers"}
+
+
+def to_markdown(html) -> str:
+    """ _ and * are not escaped: they are in file names, paths and URLs, which MISP extracts from the report """
+    return markdownify(html, heading_style='ATX', strip=['a', 'img'], escape_underscores=False, escape_asterisks=False)
+
+
+def code_blocks(soup) -> None:
+    """ Code of a highlighter as <pre>, not as a table with the line numbers in the first column """
+    for block in soup.select("div.crayon-syntax, div.urvanov-syntax-highlighter-syntax"):
+        # Crayon has a plain copy of the code, without the toolbar and line numbers
+        plain = block.select_one("textarea[class*=plain]")
+        if plain:
+            pre = soup.new_tag("pre")
+            pre.string = plain.get_text()
+            block.replace_with(pre)
+
+    for table in soup.find_all("table"):
+        cells = table.find_all("td")
+        code = [cell for cell in cells if LINE_NUMBER_CLASSES.isdisjoint(cell.get("class", []))]
+        if len(code) == len(cells):
+            continue
+        lines = []
+        for cell in code:
+            rows = cell.select(".crayon-line, div.line")
+            lines += [row.get_text() for row in rows] if rows else [cell.get_text()]
+        pre = soup.new_tag("pre")
+        pre.string = "\n".join(lines)
+        table.replace_with(pre)
 
 
 def same_title(heading, title) -> bool:
@@ -152,9 +183,23 @@ def remove_clutter(article, heading) -> None:
             tag.decompose()
 
 
+def markdown_blocks(text) -> list:
+    """ The blocks of Markdown between blank lines. A fenced code block is one block, with its blank lines. """
+    blocks = [""]
+    fenced = False
+    for line in text.split("\n"):
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        if line.strip() or fenced:
+            blocks[-1] += line + "\n"
+        elif blocks[-1]:
+            blocks.append("")
+    return [block.strip() for block in blocks if block.strip()]
+
+
 def trim_report(text, title, trim_start) -> str:
     """ Cut the Markdown of an article to the title and what follows, up to the share buttons, related posts or comments """
-    blocks = [block.strip() for block in re.split(r"\n\s*\n", text) if block.strip()]
+    blocks = markdown_blocks(text)
     start = 0
     if trim_start:
         headings = [i for i, block in enumerate(blocks) if block.startswith("# ")]
@@ -167,8 +212,9 @@ def trim_report(text, title, trim_start) -> str:
     kept = []
     length = 0
     for i, block in enumerate(blocks[start:]):
+        marker = len(block) <= 160 and not block.startswith("```") and CLOSING.match(block.splitlines()[0])
         # Not the title, it can look like a marker: "Weekly Recap: ..."
-        if not (i == 0 and block.startswith("#")) and len(block) <= 160 and CLOSING.match(block.splitlines()[0]):
+        if marker and not (i == 0 and block.startswith("#")):
             if length >= 400:
                 break
             # A marker above the article, e.g. a share bar
@@ -518,19 +564,20 @@ class MispScraperEvent():
         """ The article in a raw HTML page as Markdown, without the menus, share buttons, related posts and comments """
         if not rawhtml:
             return False
-        toStrip = ['a', 'img']
 
         page = BeautifulSoup(rawhtml, 'html.parser')
+        code_blocks(page)
         for tag in page.find_all(REMOVED_TAGS):
             tag.decompose()
-        whole_page = markdownify(str(page), heading_style='ATX', strip=toStrip)
+        whole_page = to_markdown(str(page))
 
         soup = BeautifulSoup(rawhtml, 'html.parser')
+        code_blocks(soup)
         heading = find_title_heading(soup, title)
         article, found_by = find_article(soup, heading, self._article_selector(link))
         remove_clutter(article, heading)
         # A <main> or the whole page still has the menus above the article
-        report = trim_report(markdownify(str(article), heading_style='ATX', strip=toStrip), title, found_by in ["main", "page"])
+        report = trim_report(to_markdown(str(article)), title, found_by in ["main", "page"])
         # When the rules do not fit the page, the page with its clutter is better than losing the article.
         # Not for a selector of the site: a short article on a page with a lot around it is a small part of the page.
         if len(report) < 300 or (found_by != "selector" and len(report) < len(whole_page) / 5):
