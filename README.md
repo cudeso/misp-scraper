@@ -119,6 +119,12 @@ The warninglist has to be of type **string**. Do not forget to enable it.
 
 Events can also be deleted automatically when the scraper assumes an HTTP error, for example when no content is returned or when the site answers with a 403. This is set with **autodelete_when_assumed_errors**.
 
+# Retry when a site is busy
+
+When fetching an article times out, fails to connect or gets HTTP 408, 425, 429, 500, 502, 503 or 504, the scraper does not create the event yet. It stores the article in Redis and tries again on the next cron run, up to **fetch_attempts** times (default 4, so about three hours with an hourly cron). Only after the last attempt is the event created and tagged `misp-scraper:HTTP=<status>`, or deleted with **autodelete_when_assumed_errors**. Set `fetch_attempts = 1` to keep the old behaviour.
+
+Manual submissions and links that other programs publish to the Redis channel are retried as well. The cron publishes them again, so it has to run even if you have no feeds.
+
 # Screenshots
 
 ![misp-scraper-Components.drawio.png](assets/misp-scraper-Components.drawio.png)
