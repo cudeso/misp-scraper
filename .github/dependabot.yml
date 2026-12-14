@@ -17,6 +17,10 @@ updates:
     # and the lower bound is what misp-scraper needs, not what it was tested
     # with.
     versioning-strategy: increase-if-necessary
+    # pymisp 3 needs Python 3.11, and misp-scraper still runs on 3.10
+    ignore:
+      - dependency-name: pymisp
+        update-types: ["version-update:semver-major"]
     groups:
       python-dependencies:
         patterns:
