@@ -14,10 +14,10 @@ cp ../feedlist.json config/feedlist.json
 cp env.example .env
 ```
 
-Set `misp_url` and `misp_key` in `config/scraper.py`, and `REDIS_PASSWORD` in `.env` to the password of the existing redis. For a redis on another host set `REDIS_HOST` and `REDIS_PORT` as well.
+Set `misp_url` and `misp_key` in `config/scraper.py`, and `REDIS_PASSWORD` in `.env` to the password of the existing redis. For a redis on another host set `REDIS_HOST` and `REDIS_PORT` as well. To write to more than one MISP, set `misp_instances` instead (see [the main README](../README.md#more-than-one-misp)).
 
 The entrypoint checks that `config/scraper.py` imports and that `misp_url` and
-`misp_key` are set.
+`misp_key` are set, or that `misp_instances` is valid.
 
 The MISP user of `misp_key` needs a role with the **Tagger** and **Tag Editor** permissions, otherwise no tags are added to the events.
 

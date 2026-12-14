@@ -23,7 +23,16 @@ from flask import Flask, render_template, request, url_for, flash, redirect
 sys.path.insert(0, "/var/www/MISP/misp-custom/scripts/misp-scraper")
 from urllib.parse import urlparse
 from scraper import *
+# For settings an older scraper.py may not have
+import scraper as scraper_settings
 
+
+# Settings an entry of misp_instances can set. What an entry leaves out comes from the top-level setting.
+MISP_INSTANCE_SETTINGS = ["misp_url", "misp_key", "misp_verifycert", "misp_distribution", "misp_threat_level_id",
+                          "misp_analysis_level", "misp_scraper_event", "misp_retentiontime", "misp_scraper_tags",
+                          "misp_scraper_tags_local", "misp_warninglist", "misp_warninglist_required_strings",
+                          "misp_hard_delete_on_cleanup", "misp_scraper_tags_prefix", "extract_elements",
+                          "autodelete_when_no_required_strings", "autodelete_when_assumed_errors"]
 
 # Dropped from article URLs, as are utm_*. Other query parameters are kept: some sites use them to identify the article.
 TRACKING_PARAMETERS = ["fbclid", "gclid", "msclkid", "mc_cid", "mc_eid", "_hsenc", "_hsmi"]
@@ -47,6 +56,21 @@ def is_pdf(response) -> bool:
     """ The fetched article is a PDF, by its Content-Type or, for servers that send another one, by the file itself """
     content_type = response.headers.get("content-type") or ""
     return "application/pdf" in content_type.lower() or response.content[:1024].lstrip().startswith(b"%PDF-")
+
+
+def fetch_article(link) -> dict:
+    """ Fetch an article once for all MISP instances: {"status": ...} for an HTTP error, otherwise {"pdf": ...} or
+        {"rawhtml": ...}. Empty if it could not be fetched; MISP then imports it from the URL. """
+    try:
+        response = cf_requests.get(link, impersonate="chrome", timeout=30)
+    except Exception as e:
+        logging.error("Unable to pre-fetch raw HTML for {} {}".format(link, e))
+        return {}
+    if not response.ok:
+        return {"status": response.status_code}
+    if is_pdf(response):
+        return {"pdf": response.content}
+    return {"rawhtml": response.text}
 
 
 class MispScraperFeedparser():
@@ -208,10 +232,10 @@ class MispScraperRedis():
         self.config = config
 
         self.redis = redis.Redis(host=config.redis_host, port=config.redis_port, password=config.redis_password, decode_responses=True)
-        self.misp_scraper_event = MispScraperEvent()
+        # Every article goes to each of them
+        self.misp_scraper_events = [MispScraperEvent(instance) for instance in config.misp_instances]
         self.channel = config.redis_channel
         self.scraper_redis_sleep = config.redis_scraper_redis_sleep
-        self.misp_scraper_tags_prefix = config.misp_scraper_tags_prefix
 
     def publish(self, message) -> bool:
         """ Publish to Redis"""
@@ -226,7 +250,7 @@ class MispScraperRedis():
         """ Subscribe to the Redis messages and create MISP events for incoming messages"""
         sub = self.redis.pubsub()
         sub.subscribe(self.channel)
-        logging.info("Starting subscribe")
+        logging.info("Starting subscribe for MISP {}".format(", ".join(e.name for e in self.misp_scraper_events)))
         for message in sub.listen():
             if message["type"] != "message":
                 continue
@@ -250,63 +274,57 @@ class MispScraperRedis():
                 if not link.startswith(("http://", "https://")):
                     link = "https://{}".format(link)
 
-                # One event per article, whichever feeds bring it in. 
                 manual = feed == self.config.manual_feedsource
-                if not manual:
-                    existing_event = self.misp_scraper_event.find_existing_event(link)
-                    if existing_event:
-                        logging.info("{} from feed {} was already collected in event {}".format(link, feed_title, existing_event))
-                        self.misp_scraper_event.add_data_collection_source(existing_event, feed_title)
-                        continue
+                # Fetched once, for the MISP instances that need it
+                article = None
+                for misp_scraper_event in self.misp_scraper_events:
+                    # A MISP that is down or fails does not stop the others
+                    try:
+                        if not misp_scraper_event.connect():
+                            continue
 
-                if not title:
-                    f = MispScraperFeedparser()
-                    if rawhtml:
-                        title = f.get_page_title(False, rawhtml) or "Raw HTML"
-                    else:
-                        title = f.get_page_title(link) or link
+                        # One event per article, whichever feeds bring it in.
+                        if not manual:
+                            existing_event = misp_scraper_event.find_existing_event(link)
+                            if existing_event:
+                                logging.info("{} from feed {} was already collected in event {} on MISP {}".format(link, feed_title, existing_event, misp_scraper_event.name))
+                                misp_scraper_event.add_data_collection_source(existing_event, feed_title)
+                                continue
 
-                # Avoid adding a manual submit twice
-                if manual:
-                    misp_title = "{}{}".format(self.config.misp_scraper_event, title).strip()
-                    misp_tag = "{}:data-collection-source:{}".format(misp_scraper_tags_prefix, feed_title)
-                    res = self.misp_scraper_event.misp.search(eventinfo=misp_title, tags=[misp_tag], pythonify=True)
-                    if isinstance(res, dict) and "errors" in res:
-                        logging.warning("Unable to check if {} was already submitted, creating the event: {}".format(misp_title, res["errors"]))
-                    elif len(res) > 0:
-                        logging.debug("Skipping creation of MISP event {}, already there.".format(misp_title))
-                        continue
+                        if not title:
+                            f = MispScraperFeedparser()
+                            if rawhtml:
+                                title = f.get_page_title(False, rawhtml) or "Raw HTML"
+                            else:
+                                title = f.get_page_title(link) or link
 
-                self.misp_scraper_event.create_event(feed_title, feed, title, link, feed_tags, rawhtml, additional_attributes, published)
-                time.sleep(self.scraper_redis_sleep)
+                        # Avoid adding a manual submit twice
+                        if manual and misp_scraper_event.find_manual_event(title, feed_title):
+                            continue
+
+                        if article is None and not rawhtml:
+                            article = fetch_article(link)
+                        misp_scraper_event.create_event(feed_title, feed, title, link, feed_tags, rawhtml, additional_attributes, published, article)
+                        time.sleep(self.scraper_redis_sleep)
+                    except Exception as e:
+                        logging.error("Unable to handle message for link {} on MISP {} {}".format(link, misp_scraper_event.name, e))
             except Exception as e:
                 logging.error("Unable to handle message for link {} {}".format(link, e))
 
 
 class MispScraperEvent():
-    def __init__(self) -> None:
+    def __init__(self, instance) -> None:
+        """ Events in one MISP, an entry of config.misp_instances """
         config = MispScraperConfig()
-        self.misp_key = config.misp_key
-        self.misp_url = config.misp_url
-        self.misp_verifycert = config.misp_verifycert
-        self.misp_distribution = config.misp_distribution
-        self.misp_threat_level_id = config.misp_threat_level_id
-        self.misp_analysis_level = config.misp_analysis_level
-        self.misp_scraper_event = config.misp_scraper_event
-        self.misp_scraper_tags = config.misp_scraper_tags
-        self.misp_scraper_tags_local = config.misp_scraper_tags_local
-        self.misp_scraper_tags_prefix = config.misp_scraper_tags_prefix
+        self.name = instance["name"]
+        for setting in MISP_INSTANCE_SETTINGS:
+            setattr(self, setting, instance[setting])
+
         self.rawhtml_distribution = config.rawhtml_distribution
         self.rawhtml_sharing_group_id = config.rawhtml_sharing_group_id
-        self.misp_warninglist = config.misp_warninglist
-        self.misp_warninglist_required_strings = config.misp_warninglist_required_strings
-        self.autodelete_when_no_required_strings = config.autodelete_when_no_required_strings
-        self.misp_hard_delete_on_cleanup = config.misp_hard_delete_on_cleanup
         self.manual_feedsource = config.manual_feedsource
-        self.misp_retentiontime = config.misp_retentiontime
-        self.autodelete_when_assumed_errors = config.autodelete_when_assumed_errors
         self.attach_pdf = config.attach_pdf
-        self.add_source_website_as_tag = add_source_website_as_tag
+        self.add_source_website_as_tag = config.add_source_website_as_tag
 
         self.misp_headers = {
             "Authorization": self.misp_key,
@@ -315,8 +333,18 @@ class MispScraperEvent():
             "X-Requested-With": "XMLHttpRequest"
         }
 
-        self.misp = PyMISP(self.misp_url, self.misp_key, self.misp_verifycert)
-        #self.misp = ExpandedPyMISP(self.misp_url, self.misp_key, self.misp_verifycert)
+        self.misp = None
+
+    def connect(self) -> bool:
+        """ PyMISP connects when it is created. Done when first needed, so a MISP that is down does not stop the others. """
+        if self.misp is None:
+            try:
+                # Only a connect timeout: a MISP that does not answer would hold up the others, a slow search is fine
+                self.misp = PyMISP(self.misp_url, self.misp_key, self.misp_verifycert, timeout=(10, None))
+            except PyMISPError as e:
+                logging.error("Unable to connect to MISP {} {}".format(self.name, e))
+                return False
+        return True
 
     def _add_attribute(self, event, category, type, comment, value, correlate=False) -> bool:
         """ Add an attribute to a MISP event """
@@ -371,7 +399,7 @@ class MispScraperEvent():
         if not urlparse(link).hostname:
             return None
         if not self.misp_scraper_tags_local:
-            logging.warning("Not checking if {} was already collected, misp_scraper_tags_local is empty".format(link))
+            logging.warning("Not checking if {} was already collected on MISP {}, misp_scraper_tags_local is empty".format(link, self.name))
             return None
 
         # Also the link as received, that is how events from before the normalisation store it
@@ -381,7 +409,7 @@ class MispScraperEvent():
         except Exception as e:
             res = {"errors": e}
         if "errors" in res:
-            logging.warning("Unable to check if {} was already collected, creating the event: {}".format(link, res["errors"]))
+            logging.warning("Unable to check if {} was already collected on MISP {}, creating the event: {}".format(link, self.name, res["errors"]))
             return None
 
         # The article link, not the feed URL
@@ -390,9 +418,22 @@ class MispScraperEvent():
                 return attribute["Event"]["uuid"]
         return None
 
+    def find_manual_event(self, title, feed_title) -> bool:
+        """ A manual submit with this title is already in MISP. False if there is none, or if we could not check. """
+        misp_title = "{}{}".format(self.misp_scraper_event, title).strip()
+        misp_tag = "{}:data-collection-source:{}".format(self.misp_scraper_tags_prefix, feed_title)
+        res = self.misp.search(eventinfo=misp_title, tags=[misp_tag], pythonify=True)
+        if isinstance(res, dict) and "errors" in res:
+            logging.warning("Unable to check if {} was already submitted to MISP {}, creating the event: {}".format(misp_title, self.name, res["errors"]))
+            return False
+        if len(res) > 0:
+            logging.debug("Skipping creation of MISP event {} on MISP {}, already there.".format(misp_title, self.name))
+            return True
+        return False
+
     def _flag_http_error(self, event, link, status) -> None:
         """ Tag or delete an event for which the article could not be fetched """
-        logging.error("Got HTTP {} for {}".format(status, link))
+        logging.error("Got HTTP {} for {} in event {} on MISP {}".format(status, link, event.uuid, self.name))
         if self.autodelete_when_assumed_errors:
             self.misp.delete_event(event.uuid)
             logging.debug("Deleting event for {}".format(link))
@@ -424,24 +465,20 @@ class MispScraperEvent():
         if 'EventReport' in report and 'id' in report['EventReport']:
             logging.debug("{} added as report".format(source))
             return self._process_report(event, link, report['EventReport']['id'], extract_elements)
-        logging.error("Unable to add report to event from {}".format(source))
+        logging.error("Unable to add report from {} to event {} on MISP {}".format(source, event.uuid, self.name))
         return False
 
-    def _add_misp_report(self, event, link, extract_elements, rawhtml=False) -> bool:
-        """ Add a MISP report to a MISP event """
+    def _add_misp_report(self, event, link, extract_elements, rawhtml=False, article=None) -> bool:
+        """ Add a MISP report to a MISP event. article is what fetch_article returned for link, fetched here if None. """
         pdf = None
         if not rawhtml and link:
-            try:
-                response = cf_requests.get(link, impersonate="chrome", timeout=30)
-                if not response.ok:
-                    self._flag_http_error(event, link, response.status_code)
-                    return False
-                if is_pdf(response):
-                    pdf = response.content
-                else:
-                    rawhtml = response.text
-            except Exception as e:
-                logging.error("Unable to pre-fetch raw HTML for {} {}".format(link, e))
+            if article is None:
+                article = fetch_article(link)
+            if "status" in article:
+                self._flag_http_error(event, link, article["status"])
+                return False
+            pdf = article.get("pdf")
+            rawhtml = article.get("rawhtml", False)
 
         if pdf is not None:
             text = self._convert_pdf(pdf, link)
@@ -502,7 +539,7 @@ class MispScraperEvent():
             return match
 
         except Exception as e:
-            logging.error("Failed to parse warninglist for required strings {} {}".format(self.misp_warninglist_required_strings, e))
+            logging.error("Failed to parse warninglist for required strings {} on MISP {} {}".format(self.misp_warninglist_required_strings, self.name, e))
             return None
 
     def cleanup_event(self, event) -> bool:
@@ -523,7 +560,7 @@ class MispScraperEvent():
                 return cleaned_any
 
             except Exception as e:
-                logging.error("Failed to parse warninglist for cleanup of attributes {} {}".format(self.misp_warninglist, e))
+                logging.error("Failed to parse warninglist for cleanup of attributes {} on MISP {} {}".format(self.misp_warninglist, self.name, e))
                 return False
         else:
             return False
@@ -547,8 +584,8 @@ class MispScraperEvent():
             
         return primary_data_source
     
-    def create_event(self, feed, feedsource, title, link, feed_tags, rawhtml=False, additional_attributes=[], published=False) -> bool:
-        """ Create a MISP event """
+    def create_event(self, feed, feedsource, title, link, feed_tags, rawhtml=False, additional_attributes=[], published=False, article=None) -> bool:
+        """ Create a MISP event. article is what fetch_article returned for link, so it is fetched once for all MISP instances. """
         if link:
             event = MISPEvent()
             # Without a date, MISP uses today
@@ -562,9 +599,9 @@ class MispScraperEvent():
             try:
                 event = self.misp.add_event(event, pythonify=True)
                 if isinstance(event, dict) and "errors" in event:
-                    logging.error("MISP refused to create event {}: {}".format(title, event["errors"]))
+                    logging.error("MISP {} refused to create event {}: {}".format(self.name, title, event["errors"]))
                     return False
-                logging.info("Created MISP event {} for {}".format(event.uuid, title))
+                logging.info("Created MISP event {} on MISP {} for {}".format(event.uuid, self.name, title))
 
                 for tag in self.misp_scraper_tags:
                     self._tag(event.uuid, tag)
@@ -580,7 +617,7 @@ class MispScraperEvent():
                 if self.add_source_website_as_tag:
                     primary_data_source = self._extract_primary_data_source(link)
                     if primary_data_source:
-                        primary_data_source_tag = "{}:primary-data-collection-source:{}".format(misp_scraper_tags_prefix, primary_data_source)
+                        primary_data_source_tag = "{}:primary-data-collection-source:{}".format(self.misp_scraper_tags_prefix, primary_data_source)
                         self._tag(event.uuid, primary_data_source_tag, local=True)
                         
                 if self.misp_retentiontime:
@@ -601,7 +638,7 @@ class MispScraperEvent():
                 if len(additional_attributes) > 0:
                     for attr in additional_attributes:
                         self._add_attribute(event, attr["category"], attr["type"], attr["comment"], attr["value"])
-                self._add_misp_report(event, link, extract_elements, rawhtml)
+                self._add_misp_report(event, link, self.extract_elements, rawhtml, article)
 
                 if self.attach_pdf:
                     logging.info("Attach PDF not yet implemented")
@@ -610,7 +647,7 @@ class MispScraperEvent():
 
                 return event
             except Exception as e:
-                logging.error("Failed in trying to create a MISP event {} {}".format(title, e))
+                logging.error("Failed in trying to create a MISP event {} on MISP {} {}".format(title, self.name, e))
                 return False
         else:
             logging.error("Failed in trying to create a MISP event without a link {}".format(title))
@@ -623,7 +660,6 @@ class MispScraperCron():
         self.redis = MispScraperRedis()
         config = MispScraperConfig()
         self.config = config
-        self.misp_retentiontime = config.misp_retentiontime
 
     def refresh_feed_data(self) -> None:
         """ Update the list of links found in RSS """
@@ -648,30 +684,41 @@ class MispScraperCron():
         logging.info("Finished publishing to Redis")
 
     def cleanup_events(self) -> None:
+        """ Cleanup old events in each MISP instance """
+        for misp_scraper_event in self.redis.misp_scraper_events:
+            try:
+                self._cleanup_events(misp_scraper_event)
+            except Exception as e:
+                logging.error("Unable to clean up events on MISP {} {}".format(misp_scraper_event.name, e))
+
+    def _cleanup_events(self, misp_scraper_event) -> None:
         """ Cleanup old events (passed retention date and workflow not complete"""
-        if not self.misp_retentiontime:
-            logging.debug("No retention time specified, not cleaning up events")
+        if not misp_scraper_event.misp_retentiontime:
+            logging.debug("No retention time specified for MISP {}, not cleaning up events".format(misp_scraper_event.name))
             return
 
-        if not self.config.misp_scraper_tags_local:
-            logging.error("Not cleaning up events, misp_scraper_tags_local is empty")
+        if not misp_scraper_event.misp_scraper_tags_local:
+            logging.error("Not cleaning up events on MISP {}, misp_scraper_tags_local is empty".format(misp_scraper_event.name))
             return
 
-        misp = MispScraperEvent().misp
+        if not misp_scraper_event.connect():
+            return
+
+        misp = misp_scraper_event.misp
         # Only events we created ourselves
-        scraper_tags = misp.build_complex_query(and_parameters=self.config.misp_scraper_tags_local)
+        scraper_tags = misp.build_complex_query(and_parameters=misp_scraper_event.misp_scraper_tags_local)
         events = misp.search(controller="events", tags=scraper_tags,
-                             timestamp=["3650d", self.misp_retentiontime], metadata=True)
+                             timestamp=["3650d", misp_scraper_event.misp_retentiontime], metadata=True)
         if not isinstance(events, list):
-            logging.error("Unable to search for outdated events {}".format(events))
+            logging.error("Unable to search for outdated events on MISP {} {}".format(misp_scraper_event.name, events))
             return
 
         if len(events) > 0:
             for event in events:
                 misp.delete_event(event["Event"]["id"])
-                logging.info("Delete outdated event {} - {}".format(event["Event"]["id"], event["Event"]["info"]))
+                logging.info("Delete outdated event {} - {} on MISP {}".format(event["Event"]["id"], event["Event"]["info"], misp_scraper_event.name))
         else:
-            logging.debug("No outdated events found during cron")
+            logging.debug("No outdated events found on MISP {} during cron".format(misp_scraper_event.name))
 
 
 class MispScraperConfig():
@@ -714,6 +761,30 @@ class MispScraperConfig():
         self.misp_scraper_tags_local = misp_scraper_tags_local
         self.misp_scraper_tags_prefix = misp_scraper_tags_prefix
         self.attach_pdf = attach_pdf
+        self.add_source_website_as_tag = add_source_website_as_tag
+        self.misp_instances = self._load_misp_instances()
+
+    def _load_misp_instances(self) -> list:
+        """ The MISP instances to write to. Without misp_instances in scraper.py, the one MISP of the top-level settings. """
+        defaults = {setting: getattr(self, setting) for setting in MISP_INSTANCE_SETTINGS}
+        entries = getattr(scraper_settings, "misp_instances", None)
+        if not entries:
+            return [dict(defaults, name=urlparse(self.misp_url).hostname or "MISP")]
+
+        if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+            raise ValueError("misp_instances must be a list of dicts")
+        instances = []
+        for number, entry in enumerate(entries, start=1):
+            unknown = sorted(set(entry) - set(MISP_INSTANCE_SETTINGS) - {"name"})
+            if unknown:
+                raise ValueError("misp_instances entry {} has unknown setting(s) {}".format(number, ", ".join(unknown)))
+            missing = [setting for setting in ["misp_url", "misp_key"] if not entry.get(setting)]
+            if missing:
+                raise ValueError("misp_instances entry {} needs {}".format(number, " and ".join(missing)))
+            instance = dict(defaults, **entry)
+            instance["name"] = entry.get("name") or urlparse(entry["misp_url"]).hostname or entry["misp_url"]
+            instances.append(instance)
+        return instances
 
 ###############################################
 config = MispScraperConfig()
@@ -729,6 +800,9 @@ logging.getLogger("urllib3").setLevel(logging.ERROR)
 # Warns about every malformed object in a PDF
 logging.getLogger("pypdf").setLevel(logging.ERROR)
 urllib3.disable_warnings()
+
+if getattr(scraper_settings, "misp_instances", None) and config.misp_url:
+    logging.warning("misp_instances is set, so misp_url and misp_key are not used")
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = config.flask_secret_key
@@ -772,7 +846,8 @@ def index():
             flash("Error when processing POST request from {}".format(request.remote_addr), "alert")
             logging.error("Error when processing POST request from {} {}".format(request.remote_addr, e))
 
-    return render_template('add-url.html', app_title=config.app_name, misp_url=config.misp_url, manual_feed=feed_title, manual_feedsource=feed)
+    misp_links = [(instance["name"], instance["misp_url"]) for instance in config.misp_instances]
+    return render_template('add-url.html', app_title=config.app_name, misp_links=misp_links, manual_feed=feed_title, manual_feedsource=feed)
 
 
 if __name__ == "__main__":

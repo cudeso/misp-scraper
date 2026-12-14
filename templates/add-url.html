@@ -28,7 +28,9 @@
 <body>
     <nav>
         <a href="#">{{ app_title }}</a>
-        <a href="{{ misp_url }}" target="_blank">Go to MISP</a>        
+        {% for name, url in misp_links %}
+        <a href="{{ url }}" target="_blank">Go to {{ "MISP" if misp_links|length == 1 else name }}</a>
+        {% endfor %}
     </nav>
     <hr>
     <div class="content">

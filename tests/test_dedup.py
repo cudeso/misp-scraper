@@ -72,7 +72,7 @@ class DedupTestCase(unittest.TestCase):
         with mock.patch.object(ms.redis, "Redis"):
             self.subscriber = ms.MispScraperRedis()
         self.subscriber.scraper_redis_sleep = 0
-        self.create_event = mock.patch.object(self.subscriber.misp_scraper_event, "create_event").start()
+        self.create_event = mock.patch.object(self.subscriber.misp_scraper_events[0], "create_event").start()
 
     def receive(self, *messages) -> None:
         """ Deliver messages to the subscriber as they come from the redis channel """
@@ -269,7 +269,8 @@ class TestCreateEvent(DedupTestCase):
         self.fake.misp.add_event.return_value = event
         self.fake.misp.add_attribute.return_value = {}
         self.fake.misp.add_event_report.return_value = {"EventReport": {"id": 1}}
-        creator = ms.MispScraperEvent()
+        creator = ms.MispScraperEvent(ms.MispScraperConfig().misp_instances[0])
+        creator.connect()
 
         creator.create_event("HackerNews", FEED_URL, "Dahua", ARTICLE + "?utm_source=feedburner#x", [], "<html><p>Dahua</p></html>")
 
