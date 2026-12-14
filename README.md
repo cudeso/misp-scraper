@@ -80,6 +80,20 @@ This was the first step towards fetching pages with something other than plain P
 
 When a feed links to a PDF, the report contains the text of the PDF. A PDF without text has no report and the event is tagged `misp-scraper:PDF=no-text`. On an existing setup you first have to install `pypdf` in the venv (`pip install -r requirements.txt`).
 
+# Less clutter in reports
+
+When the scraper makes the report from the HTML of a page, it looks for the article and leaves out menus, share buttons, related posts, newsletter forms and comments. It looks for the article in a `<article>` or `<main>` element, starting from the title heading. If the result is very short, the report has the whole page, as before.
+
+For a site where this does not work, set a CSS selector for the article in **article_selectors**. A site also covers its subdomains. A `scraper.py` without `article_selectors` works as before, with only the rules above.
+
+```
+article_selectors = {
+    "security.nl": "div.posting:has(h1)",
+}
+```
+
+Reports imported by MISP from the URL, when the scraper could not fetch the page, still have the whole page. Existing reports are not changed.
+
 # Automatically delete scraped attributes
 
 Not everything picked up from a page is worth keeping as a MISP attribute. 'Zone.Identifier' and 'http://google.com/ads/remarketingsetup' are typical examples.
