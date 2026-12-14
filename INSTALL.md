@@ -1,3 +1,5 @@
+misp-scraper needs Python 3.11 or later.
+
 git clone https://github.com/cudeso/misp-scraper
 cd misp-scraper
 virtualenv scraper

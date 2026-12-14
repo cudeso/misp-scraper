@@ -25,6 +25,8 @@ sudo -u www-data ../app/Console/cake Admin setSetting "Security.eventreport_enab
 
 # Install
 
+misp-scraper needs Python 3.11 or later.
+
 ```
 git clone https://github.com/cudeso/misp-scraper
 cd misp-scraper
