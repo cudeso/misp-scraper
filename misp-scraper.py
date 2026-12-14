@@ -73,6 +73,111 @@ def fetch_article(link) -> dict:
     return {"rawhtml": response.text}
 
 
+# Removed whatever their size, as the scraper always did
+REMOVED_TAGS = ["script", "head", "header", "footer", "meta", "link", "nav", "style"]
+# What a page has around the article
+CLUTTER_TAGS = REMOVED_TAGS + ["aside", "form", "iframe", "noscript", "button", "svg"]
+CLUTTER_ROLES = ["complementary", "navigation", "dialog"]
+# Whole words of a class or id: "post-sidebar" and "share_buttons", not "shared"
+CLUTTER_WORDS = {"sidebar", "related", "share", "sharing", "newsletter", "subscribe", "comment", "comments",
+                 "reply", "replies", "breadcrumb", "breadcrumbs", "popular", "trending", "modal", "popup", "cookie"}
+# A short block that starts what comes after the article
+CLOSING = re.compile(
+    r"^\W*(?:found this article interesting|share(?: this| on|:|\s*$)|tweet\b|top stories|related (?:articles|posts|stories|news)|"
+    r"you (?:may|might) also like|recommended (?:for you|reading|articles|posts|stories)|subscribe\b|sign up\b|"
+    r"get the latest|leave a (?:comment|reply)|about the author|(?:tags?|keywords)\s*(?::|$)|filed under|more (?:from|stories|news)\b|"
+    r"more about\s*$|posted in\s*$|written by\s*$|was this (?:article|post) helpful|(?:previous|next) (?:blog )?(?:post|article)\b|"
+    r"hot this week|popular (?:posts|stories)|trending\b|latest (?:news|posts)|featured resources|weekly recap|reacties\b)",
+    re.IGNORECASE)
+# Less text than this and the article was not found
+ARTICLE_MIN_TEXT = 200
+
+
+def same_title(heading, title) -> bool:
+    """ A heading is the article title. The page title often adds the site name to it. """
+    heading = " ".join(re.findall(r"\w+", heading.lower()))
+    title = " ".join(re.findall(r"\w+", (title or "").lower()))
+    return len(heading) >= 10 and len(title) >= 10 and (heading in title or title in heading)
+
+
+def find_title_heading(soup, title):
+    """ The <h1> with the article title, or the only <h1> of the page """
+    headings = soup.find_all("h1")
+    for heading in headings:
+        if same_title(heading.get_text(" "), title):
+            return heading
+    return headings[0] if len(headings) == 1 else None
+
+
+def find_article(soup, heading, selector):
+    """ The element with the article and how it was found. The whole page if it is not found. """
+    def around_heading_or_only(name):
+        if heading and heading.find_parent(name):
+            return heading.find_parent(name)
+        tags = soup.find_all(name)
+        return tags[0] if len(tags) == 1 else None
+
+    candidates = [("selector", soup.select_one(selector) if selector else None),
+                  ("articleBody", soup.find(attrs={"itemprop": "articleBody"})),
+                  ("article", around_heading_or_only("article")),
+                  ("main", around_heading_or_only("main"))]
+    for found_by, article in candidates:
+        if article and len(article.get_text(" ", strip=True)) >= ARTICLE_MIN_TEXT:
+            return article, found_by
+    return soup, "page"
+
+
+def is_clutter(tag) -> bool:
+    if tag.name in CLUTTER_TAGS or tag.get("role") in CLUTTER_ROLES:
+        return True
+    names = "{} {}".format(" ".join(tag.get("class", [])), tag.get("id") or "")
+    return not CLUTTER_WORDS.isdisjoint(re.split(r"[\W_]+", names.lower()))
+
+
+def remove_clutter(article, heading) -> None:
+    """ Remove what is not the article. Never the title heading or what holds it, nor most of the article: that is
+        a wrapper with a class like "has-sidebar", or a page in one <form>. """
+    keep = {id(tag) for tag in heading.parents} | {id(heading)} if heading else set()
+    half = len(article.get_text()) / 2
+    for tag in article.find_all(True):
+        if tag.decomposed or id(tag) in keep or not is_clutter(tag):
+            continue
+        if tag.name in REMOVED_TAGS or len(tag.get_text()) <= half:
+            tag.decompose()
+
+
+def trim_report(text, title, trim_start) -> str:
+    """ Cut the Markdown of an article to the title and what follows, up to the share buttons, related posts or comments """
+    blocks = [block.strip() for block in re.split(r"\n\s*\n", text) if block.strip()]
+    start = 0
+    if trim_start:
+        headings = [i for i, block in enumerate(blocks) if block.startswith("# ")]
+        titles = [i for i in headings if same_title(blocks[i], title)]
+        if titles:
+            start = titles[0]
+        elif headings and headings[0] < len(blocks) / 2:
+            start = headings[0]
+
+    kept = []
+    length = 0
+    for i, block in enumerate(blocks[start:]):
+        # Not the title, it can look like a marker: "Weekly Recap: ..."
+        if not (i == 0 and block.startswith("#")) and len(block) <= 160 and CLOSING.match(block.splitlines()[0]):
+            if length >= 400:
+                break
+            # A marker above the article, e.g. a share bar
+            continue
+        if "\n" not in block and re.match(r"\W*related\W*:", block, re.IGNORECASE):
+            continue
+        kept.append(block)
+        length += len(block)
+
+    report = "\n\n".join(kept)
+    if len(report) < 300 or len(report) < len(text) / 5:
+        return text
+    return report
+
+
 class MispScraperFeedparser():
     def __init__(self) -> None:
         config = MispScraperConfig()
@@ -325,6 +430,7 @@ class MispScraperEvent():
         self.manual_feedsource = config.manual_feedsource
         self.attach_pdf = config.attach_pdf
         self.add_source_website_as_tag = config.add_source_website_as_tag
+        self.article_selectors = config.article_selectors
 
         self.misp_headers = {
             "Authorization": self.misp_key,
@@ -360,19 +466,37 @@ class MispScraperEvent():
             return False
         return True
 
-    def _convert_raw_html(self, rawhtml) -> str:
-        """ Strip non-relevant data from a raw HTML blob  """
-        if rawhtml:
-            soup = BeautifulSoup(rawhtml, 'html.parser')
+    def _article_selector(self, link):
+        """ The selector in article_selectors for the site of link, or one of its parent domains """
+        host = urlparse(link).hostname or ""
+        for site, selector in self.article_selectors.items():
+            if host == site or host.endswith("." + site):
+                return selector
+        return None
 
-            toRemove = ['script', 'head', 'header', 'footer', 'meta', 'link', 'nav', 'style']
-            toStrip = ['a', 'img']
-
-            for tag in soup.find_all(toRemove):
-                tag.decompose()
-            return markdownify(str(soup), heading_style='ATX', strip=toStrip)
-        else:
+    def _convert_raw_html(self, rawhtml, link="", title="") -> str:
+        """ The article in a raw HTML page as Markdown, without the menus, share buttons, related posts and comments """
+        if not rawhtml:
             return False
+        toStrip = ['a', 'img']
+
+        page = BeautifulSoup(rawhtml, 'html.parser')
+        for tag in page.find_all(REMOVED_TAGS):
+            tag.decompose()
+        whole_page = markdownify(str(page), heading_style='ATX', strip=toStrip)
+
+        soup = BeautifulSoup(rawhtml, 'html.parser')
+        heading = find_title_heading(soup, title)
+        article, found_by = find_article(soup, heading, self._article_selector(link))
+        remove_clutter(article, heading)
+        # A <main> or the whole page still has the menus above the article
+        report = trim_report(markdownify(str(article), heading_style='ATX', strip=toStrip), title, found_by in ["main", "page"])
+        # When the rules do not fit the page, the page with its clutter is better than losing the article.
+        # Not for a selector of the site: a short article on a page with a lot around it is a small part of the page.
+        if len(report) < 300 or (found_by != "selector" and len(report) < len(whole_page) / 5):
+            logging.debug("Using the whole page of {} as report".format(link))
+            return whole_page
+        return report
 
     def _convert_pdf(self, pdf, link) -> str:
         """ Text of a PDF. Empty when it has none, such as a scanned PDF, or cannot be read. """
@@ -468,7 +592,7 @@ class MispScraperEvent():
         logging.error("Unable to add report from {} to event {} on MISP {}".format(source, event.uuid, self.name))
         return False
 
-    def _add_misp_report(self, event, link, extract_elements, rawhtml=False, article=None) -> bool:
+    def _add_misp_report(self, event, link, extract_elements, rawhtml=False, article=None, title="") -> bool:
         """ Add a MISP report to a MISP event. article is what fetch_article returned for link, fetched here if None. """
         pdf = None
         if not rawhtml and link:
@@ -489,7 +613,7 @@ class MispScraperEvent():
             return self._add_report_content(event, link, text, "PDF", extract_elements)
 
         elif rawhtml:
-            return self._add_report_content(event, link, self._convert_raw_html(rawhtml), "raw HTML", extract_elements)
+            return self._add_report_content(event, link, self._convert_raw_html(rawhtml, link, title), "raw HTML", extract_elements)
 
         elif link:
             event_url = "{}/eventReports/importReportFromUrl/{}.json".format(self.misp_url, str(event.id))
@@ -638,7 +762,7 @@ class MispScraperEvent():
                 if len(additional_attributes) > 0:
                     for attr in additional_attributes:
                         self._add_attribute(event, attr["category"], attr["type"], attr["comment"], attr["value"])
-                self._add_misp_report(event, link, self.extract_elements, rawhtml, article)
+                self._add_misp_report(event, link, self.extract_elements, rawhtml, article, title)
 
                 if self.attach_pdf:
                     logging.info("Attach PDF not yet implemented")
@@ -762,7 +886,20 @@ class MispScraperConfig():
         self.misp_scraper_tags_prefix = misp_scraper_tags_prefix
         self.attach_pdf = attach_pdf
         self.add_source_website_as_tag = add_source_website_as_tag
+        self.article_selectors = self._load_article_selectors()
         self.misp_instances = self._load_misp_instances()
+
+    def _load_article_selectors(self) -> dict:
+        """ article_selectors of scraper.py, with each selector checked so a typo shows at startup """
+        selectors = getattr(scraper_settings, "article_selectors", {})
+        if not isinstance(selectors, dict):
+            raise ValueError("article_selectors must be a dict of site: CSS selector")
+        for site, selector in selectors.items():
+            try:
+                BeautifulSoup("", "html.parser").select_one(selector)
+            except Exception as e:
+                raise ValueError("article_selectors has an invalid selector for {}: {}".format(site, e))
+        return {site.lower(): selector for site, selector in selectors.items()}
 
     def _load_misp_instances(self) -> list:
         """ The MISP instances to write to. Without misp_instances in scraper.py, the one MISP of the top-level settings. """
