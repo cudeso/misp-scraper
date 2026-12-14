@@ -19,6 +19,7 @@ from pypdf import PdfReader
 import html
 import time
 import re
+import hashlib
 from flask import Flask, render_template, request, url_for, flash, redirect
 sys.path.insert(0, "/var/www/MISP/misp-custom/scripts/misp-scraper")
 from urllib.parse import urlparse
@@ -33,6 +34,11 @@ MISP_INSTANCE_SETTINGS = ["misp_url", "misp_key", "misp_verifycert", "misp_distr
                           "misp_scraper_tags_local", "misp_warninglist", "misp_warninglist_required_strings",
                           "misp_hard_delete_on_cleanup", "misp_scraper_tags_prefix", "extract_elements",
                           "autodelete_when_no_required_strings", "autodelete_when_assumed_errors"]
+
+# Usually gone an hour later: the article is fetched again on the next cron run, up to fetch_attempts times
+TEMPORARY_HTTP_STATUS = [408, 425, 429, 500, 502, 503, 504]
+# A retry that no cron run publishes again is dropped after two days
+RETRY_TTL = 2 * 24 * 3600
 
 # Dropped from article URLs, as are utm_*. Other query parameters are kept: some sites use them to identify the article.
 TRACKING_PARAMETERS = ["fbclid", "gclid", "msclkid", "mc_cid", "mc_eid", "_hsenc", "_hsmi"]
@@ -60,12 +66,12 @@ def is_pdf(response) -> bool:
 
 def fetch_article(link) -> dict:
     """ Fetch an article once for all MISP instances: {"status": ...} for an HTTP error, otherwise {"pdf": ...} or
-        {"rawhtml": ...}. Empty if it could not be fetched; MISP then imports it from the URL. """
+        {"rawhtml": ...}. {"error": ...} if it could not be fetched, such as a timeout; MISP then imports it from the URL. """
     try:
         response = cf_requests.get(link, impersonate="chrome", timeout=30)
     except Exception as e:
-        logging.error("Unable to pre-fetch raw HTML for {} {}".format(link, e))
-        return {}
+        logging.warning("Unable to pre-fetch raw HTML for {} {}".format(link, e))
+        return {"error": str(e)}
     if not response.ok:
         return {"status": response.status_code}
     if is_pdf(response):
@@ -351,6 +357,37 @@ class MispScraperRedis():
         except Exception as e:
             logging.error("Unable to publish message {} {}".format(json.dumps(message), e))
 
+    def retry_key(self, link) -> str:
+        return "{}:retry:{}".format(self.channel, hashlib.sha1(normalise_url(link).encode()).hexdigest())
+
+    def retry_later(self, link, message, article) -> bool:
+        """ Store the message for the next cron run when the fetch failed for a reason that is usually temporary,
+            until the last of fetch_attempts. Not only feed articles: a manual submit is never sent again. """
+        key = self.retry_key(link)
+        try:
+            if "error" in article or article.get("status") in TEMPORARY_HTTP_STATUS:
+                attempt = self.redis.hincrby(key, "attempts", 1)
+                self.redis.expire(key, RETRY_TTL)
+                if attempt < self.config.fetch_attempts:
+                    self.redis.hset(key, "message", json.dumps({k: v for k, v in message.items() if k != "rawhtml"}))
+                    logging.warning("Fetching {} failed with {}, attempt {} of {}; trying again on the next cron run".format(
+                        link, article.get("error") or "HTTP {}".format(article.get("status")), attempt, self.config.fetch_attempts))
+                    return True
+            self.redis.delete(key)
+        # The same for each MISP: they all get the event, as when there was no retry
+        except redis.RedisError as e:
+            logging.error("Unable to store {} to fetch it again, creating the event: {}".format(link, e))
+        return False
+
+    def retries(self) -> dict:
+        """ The messages stored by retry_later, by key """
+        retries = {}
+        for key in self.redis.scan_iter(match="{}:retry:*".format(self.channel)):
+            message = self.redis.hget(key, "message")
+            if message:
+                retries[key] = json.loads(message)
+        return retries
+
     def subscribe(self) -> bool:
         """ Subscribe to the Redis messages and create MISP events for incoming messages"""
         sub = self.redis.pubsub()
@@ -409,6 +446,9 @@ class MispScraperRedis():
 
                         if article is None and not rawhtml:
                             article = fetch_article(link)
+                            # Before any MISP has an event for it, or the next cron run skips the article
+                            if self.retry_later(link, data, article):
+                                break
                         misp_scraper_event.create_event(feed_title, feed, title, link, feed_tags, rawhtml, additional_attributes, published, article)
                         time.sleep(self.scraper_redis_sleep)
                     except Exception as e:
@@ -796,11 +836,20 @@ class MispScraperCron():
 
     def push_to_redis(self) -> None:
         """ Push the links to Redis"""
+        retries = self.redis.retries()
+        if retries:
+            logging.info("Publishing {} article(s) to fetch again to Redis".format(len(retries)))
+        for message in retries.values():
+            self.redis.publish(message)
+
         urls = self.feedparser.get_urls()
         logging.info("Publishing {} URL(s) to Redis".format(len(urls)))
         for index, el in enumerate(urls, start=1):
             if index % 25 == 0:
                 logging.info("Publishing progress: {}/{}".format(index, len(urls)))
+            # Already published above
+            if self.redis.retry_key(el.get("link", "")) in retries:
+                continue
             rawhtml = self.feedparser.fetch_rawhtml(el.get("link", False))
             if rawhtml:
                 el["rawhtml"] = rawhtml
@@ -861,6 +910,7 @@ class MispScraperConfig():
         self.redis_port = redis_port
         self.redis_password = redis_password
         self.redis_channel = redis_channel
+        self.fetch_attempts = getattr(scraper_settings, "fetch_attempts", 4)
         self.redis_scraper_redis_sleep = redis_scraper_redis_sleep
         self.misp_scraper_log = misp_scraper_log
         self.app_name = app_name
