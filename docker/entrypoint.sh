@@ -15,17 +15,20 @@ require_config() {
         config_error
     fi
 
+    # Loads the configuration as misp-scraper.py does, which also checks misp_instances
     if ! python - <<'PY'
+import runpy
 import sys
 
 try:
-    import scraper
+    config = runpy.run_path("/app/misp-scraper.py", run_name="config-check")["config"]
 except Exception as e:
     sys.exit("misp-scraper: cannot read /config/scraper.py: {}".format(e))
 
-missing = [n for n in ("misp_url", "misp_key") if not str(getattr(scraper, n, "")).strip()]
-if missing:
-    sys.exit("misp-scraper: set {} in /config/scraper.py".format(" and ".join(missing)))
+for instance in config.misp_instances:
+    missing = [n for n in ("misp_url", "misp_key") if not str(instance[n] or "").strip()]
+    if missing:
+        sys.exit("misp-scraper: set {} in /config/scraper.py".format(" and ".join(missing)))
 PY
     then
         config_error

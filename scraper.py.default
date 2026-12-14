@@ -35,6 +35,16 @@ add_source_website_as_tag = True
 extract_elements = False
 misp_scraper_tags_prefix = "scraper"
 
+# More than one MISP: every article goes to each entry of misp_instances.
+# When set, misp_url and misp_key above are not used. Each entry needs misp_url and misp_key,
+# and can set the other misp_* settings except misp_scraper_log, extract_elements and the autodelete_* settings.
+# What an entry leaves out comes from the settings above. name is used in the log and the Flask form.
+# misp_instances = [
+#     {"name": "internal", "misp_url": "https://misp.internal", "misp_key": ""},
+#     {"name": "community", "misp_url": "https://misp.community", "misp_key": "",
+#      "misp_scraper_tags": ["tlp:amber"], "misp_warninglist": 12},
+# ]
+
 # Redis configuration
 redis_host = "redis"
 redis_password = "redispassword"

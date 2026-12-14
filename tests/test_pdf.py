@@ -66,7 +66,8 @@ class PdfTestCase(DedupTestCase):
         self.fake.misp.add_event.return_value = self.event
         self.fake.misp.add_attribute.return_value = {}
         self.fake.misp.add_event_report.return_value = {"EventReport": {"id": 1}}
-        self.creator = ms.MispScraperEvent()
+        self.creator = ms.MispScraperEvent(ms.MispScraperConfig().misp_instances[0])
+        self.creator.connect()
 
     def report(self) -> ms.MISPEventReport:
         self.fake.misp.add_event_report.assert_called_once()

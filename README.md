@@ -38,6 +38,22 @@ cp scraper.py.default scraper.py
 
 Edit `scraper.py`, then install and enable the service scripts. The paths in the .service files point at `/var/www/MISP/misp-custom/misp-scraper`, so change them if you put the scraper somewhere else. Finally add the cron job.
 
+# More than one MISP
+
+To send every article to more than one MISP, set **misp_instances** in `scraper.py` to a list with one entry per MISP. Each entry needs `misp_url` and `misp_key`, and can set the other `misp_*` settings except `misp_scraper_log`, as well as `extract_elements` and the `autodelete_*` settings. What an entry leaves out comes from the top-level settings. `name` is used in the log and in the Flask form.
+
+```
+misp_instances = [
+    {"name": "internal", "misp_url": "https://misp.internal", "misp_key": "..."},
+    {"name": "community", "misp_url": "https://misp.community", "misp_key": "...",
+     "misp_scraper_tags": ["tlp:amber"], "misp_warninglist": 12},
+]
+```
+
+The article is fetched once and added to each MISP. Duplicates are checked per MISP, so an article already in one MISP is still added to the others. A MISP that is down is skipped; it gets the article on the next cron run, when the feed still lists it. Manual submissions go to every MISP, but a MISP that was down when you submitted does not get them later.
+
+Without `misp_instances`, the scraper uses `misp_url` and `misp_key` as before.
+
 # Run without a service script and without Flask
 
 Useful when you are testing. Start the **subscriber** in one terminal, as the Apache user (`www-data`):
