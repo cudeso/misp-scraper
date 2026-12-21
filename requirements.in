@@ -21,12 +21,12 @@ curl_cffi>=0.17.0,<1    # "chrome" impersonates the newest Chrome this version k
                         # upgrade now and then so Cloudflare does not challenge it
 feedparser>=6.0.13,<7   # older ones pull in sgmllib3k, which has no wheel
                         # and needs setuptools to build
-redis>=5.0,<9
+redis>=8.2.1,<9
 beautifulsoup4>=4.12,<5
 markdownify>=1.2.4,<2
-pypdf>=7.2.0,<8         # older ones have advisories for crafted PDFs, and the
+pypdf>=7.4.1,<8         # older ones have advisories for crafted PDFs, and the
                         # scraper reads PDFs from any site
 flask>=3.0,<4
 requests>=2.32,<3       # used directly; below 2.32 is CVE-2024-35195, a
                         # verify=False that sticks to the connection pool
-urllib3>=2.0,<3         # used directly, for disable_warnings
+urllib3>=2.8.1,<3         # used directly, for disable_warnings
