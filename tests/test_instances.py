@@ -225,6 +225,13 @@ class TestInstanceSettings(InstancesTestCase):
         self.community.misp.tag.assert_any_call("uuid-727", "community:primary-data-collection-source:thehackernews.com", local=True)
         self.assertEqual(ms.requests.post.call_args.args[0], "https://misp.community/eventReports/extractAllFromReport/1.json")
 
+    def test_site_tag_of_a_blog_platform(self) -> None:
+        link = "https://netaskari.substack.com/p/dahua"
+
+        self.community_event().create_event("HackerNews", FEED_URL, "Dahua", link, [], "<p>Dahua</p>")
+
+        self.community.misp.tag.assert_any_call("uuid-727", "scraper:primary-data-collection-source:netaskari.substack.com", local=True)
+
     def test_warninglists_of_its_misp(self) -> None:
         community = self.community_event(misp_warninglist=12, misp_warninglist_required_strings=13)
         self.community.misp.get_event_reports.return_value = [{"EventReport": {"id": 1}}]

@@ -119,6 +119,10 @@ The warninglist has to be of type **string**. Do not forget to enable it.
 
 Events can also be deleted automatically when the scraper assumes an HTTP error, for example when no content is returned or when the site answers with a 403. This is set with **autodelete_when_assumed_errors**.
 
+# Site tag
+
+With **add_source_website_as_tag**, each new event is tagged with the site of the article, `scraper:primary-data-collection-source:<site>`. The site is the last two parts of the host name, except on the blog platforms in **own_site_subdomains**, where each subdomain is a site of its own (`netaskari.substack.com` instead of `substack.com`). A change to this setting applies only to events created from then on: events already in MISP keep the tag they have.
+
 # Retry when a site is busy
 
 When fetching an article times out, fails to connect or gets HTTP 408, 425, 429, 500, 502, 503 or 504, the scraper does not create the event yet. It stores the article in Redis and tries again on the next cron run, up to **fetch_attempts** times (default 4, so about three hours with an hourly cron). Only after the last attempt is the event created and tagged `misp-scraper:HTTP=<status>`, or deleted with **autodelete_when_assumed_errors**. Set `fetch_attempts = 1` to keep the old behaviour.
