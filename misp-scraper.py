@@ -516,6 +516,7 @@ class MispScraperEvent():
         self.manual_feedsource = config.manual_feedsource
         self.attach_pdf = config.attach_pdf
         self.add_source_website_as_tag = config.add_source_website_as_tag
+        self.own_site_subdomains = config.own_site_subdomains
         self.article_selectors = config.article_selectors
 
         self.misp_headers = {
@@ -785,6 +786,14 @@ class MispScraperEvent():
             if ip_pattern.match(hostname):
                 primary_data_source = "direct-ip"
             else:
+                host = hostname.rstrip(".").removeprefix("www.")
+                for platform in self.own_site_subdomains:
+                    if host == platform:
+                        return platform
+                    if host.endswith("." + platform):
+                        publication = host.removesuffix("." + platform).split(".")[-1]
+                        return "{}.{}".format(publication, platform)
+
                 # Split the hostname into parts and keep the last two segments
                 parts = hostname.split('.')
                 if len(parts) > 2:
@@ -983,6 +992,7 @@ class MispScraperConfig():
         self.misp_scraper_tags_prefix = misp_scraper_tags_prefix
         self.attach_pdf = attach_pdf
         self.add_source_website_as_tag = add_source_website_as_tag
+        self.own_site_subdomains = self._load_own_site_subdomains()
         self.article_selectors = self._load_article_selectors()
         self.misp_instances = self._load_misp_instances()
 
@@ -997,6 +1007,13 @@ class MispScraperConfig():
             except Exception as e:
                 raise ValueError("article_selectors has an invalid selector for {}: {}".format(site, e))
         return {site.lower(): selector for site, selector in selectors.items()}
+
+    def _load_own_site_subdomains(self) -> list:
+        """ The platforms, such as substack.com, where each subdomain is a publication of its own """
+        platforms = getattr(scraper_settings, "own_site_subdomains", ["substack.com", "blogspot.com", "github.io", "wordpress.com"])
+        if not isinstance(platforms, list) or not all(isinstance(platform, str) for platform in platforms):
+            raise ValueError("own_site_subdomains must be a list of domains")
+        return [platform.lower() for platform in platforms]
 
     def _load_misp_instances(self) -> list:
         """ The MISP instances to write to. Without misp_instances in scraper.py, the one MISP of the top-level settings. """
